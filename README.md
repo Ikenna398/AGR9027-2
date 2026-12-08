@@ -17,7 +17,7 @@ ikenna
 
 Uruemu
 
-workin on: 
+working on: 
 
 trio-11 and trio-13
 
