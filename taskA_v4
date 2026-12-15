@@ -1,0 +1,79 @@
+from trilobot import Trilobot
+import time
+
+robot = Trilobot()
+
+object_count = 0
+right_count = 0
+left_count = 0
+
+# Check before moving forward
+def move_forward(duration):
+    for i in range(int(duration / 0.1)):
+        distance = robot.read_distance()
+
+        if distance <= 20:
+            robot.stop()
+            return False
+
+        robot.forward(0.5)
+        time.sleep(0.1)
+
+    robot.stop()
+    return True
+
+
+# Right turn
+def turn_right():
+    global right_count
+
+    if right_count < 2:
+        robot.turn_right(0.5)
+        time.sleep(1)
+        robot.stop()
+        right_count += 1
+
+
+# Left turn
+def turn_left():
+    global left_count
+
+    if left_count < 2:
+        robot.turn_left(0.5)
+        time.sleep(1)
+        robot.stop()
+        left_count += 1
+
+
+while object_count < 3:
+
+    if move_forward(0.2):
+        continue
+
+    # Obstacle detected
+    object_count += 1
+    print("Obstacle detected:", object_count)
+
+    if object_count == 3:
+        robot.stop()
+        break
+
+    # Avoid obstacle
+    if right_count < 2:
+        turn_right()
+
+    elif left_count < 2:
+        turn_left()
+
+    else:
+        robot.stop()
+        break
+
+    # Check before moving
+    move_forward(0.5)
+
+robot.stop()
+print("Robot stopped")
+print("Total obstacles:", object_count)
+print("Right turns:", right_count)
+print("Left turns:", left_count)
