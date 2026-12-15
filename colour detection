@@ -1,0 +1,161 @@
+# Trilobot Task C: count the ripe strawberries in a picture shown to the camera.
+# Ripe = red. Unripe (green) and semi-ripe (red with an orange/yellow shoulder) fruit are not counted.
+# Overlapping berries are separated by their different shades of red.
+#
+# While running: the terminal prints the count, the underlights show one red LED per ripe berry
+# (all green when there are none), button A saves the annotated image, Ctrl+C stops.
+
+from picamera2 import Picamera2
+import cv2
+import numpy as np
+import time
+from trilobot import *
+
+# Settings (OpenCV HSV: hue 0-180, saturation and value 0-255)
+RED_SAT_MIN = 120          # lower these two if ripe berries are missed
+RED_VAL_MIN = 70
+RIPE_HUE_MAX = 7           # median hue above this = orange-red = semi-ripe
+SEMI_RIPE_FRINGE = 0.035   # orange share around a blob that marks it semi-ripe
+SPLIT_COLOUR_DIFF = 5.0    # min colour difference (Lab) between two touching berries
+SPLIT_MIN_SHARE = 0.06     # each split berry must cover at least 6% of the blob
+MIN_AREA = 120             # smallest blob (pixels at 640x480)
+
+K3 = np.ones((3, 3), np.uint8)
+K5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+
+def find_strawberries(image):
+    """Return (ripe, semi_ripe): ripe is a list of (x, y, r) circles, one per
+    ripe berry; semi_ripe is a list of contours of rejected red blobs."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    red = (cv2.inRange(hsv, (0, RED_SAT_MIN, RED_VAL_MIN), (10, 255, 255)) |
+           cv2.inRange(hsv, (170, RED_SAT_MIN, RED_VAL_MIN), (180, 255, 255)))
+    orange = cv2.inRange(hsv, (11, 100, 60), (35, 255, 255))
+
+    # Bridge thin leaf lines, remove speckle, fill the seed holes
+    mask = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, K3)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(mask)
+    cv2.drawContours(filled, contours, -1, 255, cv2.FILLED)
+
+    ripe, semi_ripe = [], []
+    img_h, img_w = mask.shape
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        pad = min(w, h) // 3 + 4
+        x0, y0 = max(x - pad, 0), max(y - pad, 0)
+        x1, y1 = min(x + w + pad, img_w), min(y + h + pad, img_h)
+        blob = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.drawContours(blob, [contour], -1, 255, cv2.FILLED, offset=(-x0, -y0))
+        if cv2.countNonZero(blob) < MIN_AREA:
+            continue
+        window = (slice(y0, y1), slice(x0, x1))
+        if is_semi_ripe(blob, hsv[window], red[window], orange[window], filled[window], min(w, h)):
+            semi_ripe.append(contour)
+        else:
+            ripe += split_berries(blob, image[window], red[window], x0, y0)
+    return ripe, semi_ripe
+
+
+def is_semi_ripe(blob, hsv, red, orange, filled, size):
+    """True if the blob is orange-red, or has an orange/yellow shoulder next to it."""
+    pixels = hsv[(blob > 0) & (red > 0)].astype(int)
+    hue = np.where(pixels[:, 0] >= 90, pixels[:, 0] - 180, pixels[:, 0])
+    if np.median(hue) > RIPE_HUE_MAX:
+        return True
+    # Orange pixels in a ring around the blob, at least 70% as bright as the berry
+    k = int(0.4 * size) | 1
+    ring = (cv2.dilate(blob, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0) & (filled == 0)
+    bright = (orange > 0) & (hsv[..., 2] >= 0.7 * np.median(pixels[:, 2]))
+    return np.count_nonzero(ring & bright) > SEMI_RIPE_FRINGE * cv2.countNonZero(blob)
+
+
+def split_berries(blob, bgr, red, x0, y0):
+    """Return one (x, y, r) circle per berry, splitting two overlapping berries by colour."""
+    lab = cv2.cvtColor(cv2.medianBlur(bgr, 5), cv2.COLOR_BGR2LAB).astype(np.float32)
+    inner = cv2.erode(blob, K5) & red               # skip the blurred rim and seeds
+    parts = [blob]
+    if cv2.countNonZero(inner) >= 100:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.5)
+        _, labels, centres = cv2.kmeans(lab[inner > 0], 2, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+        diff = np.linalg.norm(centres[0] - centres[1])
+        label_map = np.zeros(blob.shape, np.uint8)
+        label_map[inner > 0] = labels.ravel() + 1
+        halves = [cv2.morphologyEx(np.uint8(label_map == n) * 255, cv2.MORPH_OPEN, K3) for n in (1, 2)]
+        big_enough = min(map(cv2.countNonZero, halves)) >= SPLIT_MIN_SHARE * cv2.countNonZero(blob)
+        if diff >= SPLIT_COLOUR_DIFF and big_enough:
+            # A real fruit edge is a sharp colour step; shading is a gentle ramp
+            gx, gy = cv2.Sobel(lab, cv2.CV_32F, 1, 0), cv2.Sobel(lab, cv2.CV_32F, 0, 1)
+            gradient = np.sqrt((gx ** 2 + gy ** 2).sum(axis=2)) / 8
+            border = (cv2.dilate(halves[0], K3) > 0) & (cv2.dilate(halves[1], K3) > 0)
+            if border.any() and np.percentile(gradient[border], 75) >= 0.15 * diff:
+                parts = halves
+    circles = []
+    for part in parts:
+        contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        (cx, cy), r = cv2.minEnclosingCircle(max(contours, key=cv2.contourArea))
+        circles.append((int(cx) + x0, int(cy) + y0, max(4, int(r))))
+    return circles
+
+
+def draw(image, ripe, semi_ripe):
+    """Blue numbered circles on ripe berries, yellow outlines on semi-ripe blobs."""
+    out = image.copy()
+    cv2.drawContours(out, semi_ripe, -1, (0, 255, 255), 1)
+    for n, (x, y, r) in enumerate(ripe, 1):
+        cv2.circle(out, (x, y), r, (255, 0, 0), 2)
+        cv2.putText(out, str(n), (x - 6, y + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+    return out
+
+
+# ---------------------------------------------------------------- Robot
+tbot = Trilobot()
+LEDS = (LIGHT_FRONT_LEFT, LIGHT_MIDDLE_LEFT, LIGHT_REAR_LEFT,
+        LIGHT_REAR_RIGHT, LIGHT_MIDDLE_RIGHT, LIGHT_FRONT_RIGHT)
+
+
+def show_on_leds(count):
+    """One red LED per ripe berry (max 6); all green when there are none."""
+    for i, light in enumerate(LEDS):
+        if count == 0:
+            colour = (0, 255, 0)
+        elif i < count:
+            colour = (255, 0, 0)
+        else:
+            colour = (0, 0, 0)
+        tbot.set_underlight(light, colour, show=False)
+    tbot.show_underlighting()
+
+
+# "RGB888" gives BGR pixels, which is what OpenCV expects; 640x480 keeps enough detail to split overlaps
+camera = Picamera2()
+camera.configure(camera.create_preview_configuration(main={"size": (640, 480), "format": "RGB888"}))
+camera.start()
+time.sleep(2)  # let the exposure settle
+
+recent = []    # counts from the last 5 frames
+shown = None
+was_pressed = False
+print("Counting ripe strawberries. Button A = save image, Ctrl+C = stop")
+try:
+    while True:
+        image = camera.capture_array()
+        ripe, semi_ripe = find_strawberries(image)
+        recent = (recent + [len(ripe)])[-5:]
+        count = int(np.median(recent))  # median of 5 frames ignores a one-off bad frame
+        if count != shown:
+            shown = count
+            print("Ripe strawberries:", count)
+            show_on_leds(count)
+        pressed = tbot.read_button(BUTTON_A)
+        if pressed and not was_pressed:  # save once per press
+            name = time.strftime("strawberries_%H%M%S.png")
+            cv2.imwrite(name, draw(image, ripe, semi_ripe))
+            print("Saved", name)
+        was_pressed = pressed
+except KeyboardInterrupt:
+    pass
+finally:
+    tbot.clear_underlighting()
+    camera.stop()
